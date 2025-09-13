@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>ZAIN.NET Crypto Futures – Mobile Friendly Build</title>
+<style>
+:root{--bg:#071024;--card:#0f1724;--muted:#9fb0c8;--text:#e6f2ff}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font-family:Inter,system-ui,Arial}
+.wrap{max-width:980px;margin:12px auto;padding:12px}
+.card{background:var(--card);padding:12px;border-radius:10px;border:1px solid #122033;margin-bottom:12px}
+.controls{display:grid;gap:8px}
+input,select,button,textarea{width:100%;padding:8px;border-radius:8px;border:1px solid #21324a;background:#071822;color:var(--text)}
+button.primary{background:#0b6b4f;color:#e9fff1;border:none}
+#chart{height:320px;background:#041229;border-radius:8px}
+.list{display:grid;grid-template-columns:repeat(2,1fr);gap:8px}
+@media(max-width:700px){.list{grid-template-columns:1fr}}
+.coin{padding:10px;border-radius:8px;border:1px solid #16304a}
+.small{font-size:13px;color:var(--muted)}
+#log{white-space:pre-wrap;max-height:220px;overflow:auto;font-size:13px;color:#bfe5ff}
+.link{color:#9fd1ff;text-decoration:underline;cursor:pointer}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <h2 style="margin:0 0 8px 0">ZAIN.NET - Mobile Scan</h2>
+    <div class="controls">
+      <label>Timeframes (pilih, urutan = utama pertama)<select id="tf" multiple>
+        <option value="1m">1m</option>
+        <option value="5m">5m</option>
+        <option value="15m">15m</option>
+        <option value="30m">30m</option>
+        <option value="1h" selected>1h</option>
+        <option value="4h" selected>4h</option>
+        <option value="1d" selected>1d</option>
+      </select></label>
+      <label>Jumlah candle<input id="limit" type="number" value="300" min="50" max="1000"></label>
+      <label>Top N<input id="topN" type="number" value="20" min="5" max="200"></label>
+      <label>Modal (Rp)<input id="capital" type="number" value="1000000"></label>
+      <label>IDR per USDT<input id="idrPerUSDT" type="number" value="15000"></label>
+      <div style="display:flex;gap:8px">
+        <button class="primary" id="startBtn">Start Scan</button>
+        <button id="stopBtn">Stop</button>
+        <button id="clearBtn">Clear</button>
+      </div>
+      <div class="small">Status: <span id="status">Idle</span></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3 style="margin:0 0 8px 0">Results</h3>
+    <div id="list" class="list"></div>
+  </div>
+
+  <div class="card">
+    <h3 style="margin:0 0 8px 0">Chart</h3>
+    <div id="chart">(Chart di sini)</div>
+    <div id="chartInfo" class="small"></div>
+  </div>
+
+  <div class="card">
+    <h3 style="margin:0 0 8px 0">Log / Errors (akan tampil di HP)</h3>
+    <div id="log">Ready. Tekan Start Scan.</div>
+  </div>
+</div>
+
+<script>
+// Mobile-friendly rebuild. All errors and progress written to #log so kamu bisa lihat di HP.
+const $ = s => document.querySelector(s);
+function log(t){ const el = $('#log'); el.innerText += '
+' + (new Date().toLocaleTimeString()) + ' • ' + t; el.scrollTop = el.scrollHeight; console.log(t); }
+function clearLog(){ $('#log').innerText = ''; }
+
+let abort = false;
+$('#startBtn').addEventListener('click', ()=>{ abort=false; startScan(); });
+$('#stopBtn').addEventListener('click', ()=>{ abort=true; $('#status').innerText='Stopped'; log('User stopped scan'); });
+$('#clearBtn').addEventListener('click', ()=>{ $('#list').innerHTML=''; clearLog(); $('#status').innerText='Idle'; log('Cleared UI'); });
+
+// Simple indicator implementations
+function SMA(data,p){ if(!data||data.length===0) return []; let out=[]; let s=0; for(let i=0;i<data.length;i++){ s+=data[i]; if(i>=p) s-=data[i-p]; out.push(i>=p-1? s/p : null); } return out; }
+function EMA(data,p){ if(!data||data.length===0) return []; let out=[]; let k=2/(p+1), prev=null; for(let i=0;i<data.length;i++){ prev = prev===null ? data[i] : (data[i]-prev)*k + prev; out.push(prev); } return out; }
+function RSI(closes,p=14){ if(!closes) return []; let out=Array(closes.length).fill(null), g=0,l=0; for(let i=1;i<closes.length;i++){ let d=closes[i]-closes[i-1], gg=Math.max(d,0), ll=Math.max(-d,0); if(i<=p){ g+=gg; l+=ll; if(i===p){ let rs=g/Math.max(l,1e-9); out[i]=100-100/(1+rs); } } else { g=(g*(p-1)+gg)/p; l=(l*(p-1)+ll)/p; let rs=g/Math.max(l,1e-9); out[i]=100-100/(1+rs); } } return out; }
+function ATR(highs,lows,closes,p=14){ if(!closes) return []; let trArr=[]; for(let i=0;i<closes.length;i++){ if(i===0){ trArr.push(highs[i]-lows[i]); continue; } let tr=Math.max(highs[i]-lows[i], Math.abs(highs[i]-closes[i-1]), Math.abs(lows[i]-closes[i-1])); trArr.push(tr); } return SMA(trArr,p); }
+
+// majorityDirection helper
+function majorityDirection(signals){ let lw=0, sw=0, qw=0; for(const s of signals){ if(s.sig==='long') lw+=s.weight||1; else if(s.sig==='short') sw+=s.weight||1; else qw+=s.weight||1; } if(lw>sw && lw>qw) return 'long'; if(sw>lw && sw>qw) return 'short'; return 'queue'; }
+
+// fetch helper with simple proxy fallback
+async function fetchJSON(url){ try{ const r = await fetch(url); if(!r.ok) throw new Error('HTTP '+r.status); return await r.json(); }catch(e){ log('Direct fetch failed: '+e.message); try{ const proxy='https://api.allorigins.win/raw?url='; const r2 = await fetch(proxy + encodeURIComponent(url)); if(!r2.ok) throw new Error('Proxy HTTP '+r2.status); const txt = await r2.text(); try{ return JSON.parse(txt); }catch(er){ return txt; } }catch(er2){ log('Proxy fetch failed: '+er2.message); throw er2; } } }
+
+// Minimal exchanges list (binance only to keep mobile simple)
+async function fetchTickersBinance(){ const url='https://fapi.binance.com/fapi/v1/ticker/24hr'; return await fetchJSON(url); }
+async function fetchKlinesBinance(symbol, interval, limit){ const url = `https://fapi.binance.com/fapi/v1/klines?symbol=${symbol}&interval=${interval}&limit=${limit}`; return await fetchJSON(url); }
+
+function mapTfToBinance(tf){ const m={'1m':'1m','5m':'5m','15m':'15m','30m':'30m','1h':'1h','4h':'4h','1d':'1d'}; return m[tf]||'1h'; }
+
+// analyze candles
+function analyze(normalized){ const highs=normalized.map(k=>+k[2]), lows=normalized.map(k=>+k[3]), closes=normalized.map(k=>+k[4]), vols=normalized.map(k=>+k[5]||0); const last=closes.at(-1)||0; const rsiArr=RSI(closes,14); const atrArr=ATR(highs,lows,closes,14); return {highs,lows,closes,vols,last,rsiVal:rsiArr.at(-1)||50,atr:atrArr}; }
+
+// simple scoring
+function scoreFrom(ind){ let s=0; const reasons=[]; if(ind.rsiVal<40){ s+=1; reasons.push('RSI low'); } if(ind.rsiVal>60){ s-=1; reasons.push('RSI high'); } return {score:s,reasons}; }
+
+// calc dynamic levels per TF
+function calcLevelsPerTF(perTF, srNearest, side){ const levels={}; for(const tf in perTF){ const p=perTF[tf]; if(!p) continue; const ind=p.ind; const atr = (ind.atr && ind.atr.at(-1))||0; const last = ind.last||0; let sl = side==='long' ? last - atr*1.2 : last + atr*1.2; if(side==='long' && srNearest && srNearest.below && srNearest.below.length){ const s = Math.max(...srNearest.below); if(s<last && s>sl) sl=s; } if(side==='short' && srNearest && srNearest.above && srNearest.above.length){ const r = Math.min(...srNearest.above); if(r>last && r<sl) sl=r; } let tp1 = side==='long' ? last + atr*1.5 : last - atr*1.5; let tp2 = side==='long' ? last + atr*2.5 : last - atr*2.5; let tp3 = side==='long' ? last + atr*4 : last - atr*4; if(side==='long' && srNearest && srNearest.above && srNearest.above.length) tp1 = srNearest.above[0] || tp1; if(side==='short' && srNearest && srNearest.below && srNearest.below.length) tp1 = srNearest.below[0] || tp1; if(side==='long' && ind.rsiVal>80) tp1 = Math.min(tp1, last + atr); if(side==='short' && ind.rsiVal<20) tp1 = Math.max(tp1, last - atr); levels[tf]={sl,tp1,tp2,tp3}; } return levels; }
+
+// helper to cluster pivot levels simple
+function cluster(levels,eps=0.003){ if(!levels||levels.length===0) return []; const s=[...levels].sort((a,b)=>a-b); const clusters=[]; let c=[s[0]]; for(let i=1;i<s.length;i++){ if(Math.abs(s[i]-s[i-1])/Math.max(1e-9,s[i-1])<=eps) c.push(s[i]); else{ clusters.push(c.reduce((a,b)=>a+b,0)/c.length); c=[s[i]]; } } clusters.push(c.reduce((a,b)=>a+b,0)/c.length); return clusters; }
+function nearestSR(levels,price){ if(!levels) return {above:[],below:[]}; const above=levels.filter(x=>x>price).sort((a,b)=>a-b).slice(0,3); const below=levels.filter(x=>x<price).sort((a,b)=>b-a).slice(0,3); return {above,below}; }
+
+// Main scan
+async function startScan(){ try{
+    $('#status').innerText='Scanning...'; log('Scan started'); $('#list').innerHTML='';
+    const tfSel = [...$('#tf').selectedOptions].map(o=>o.value); const timeframes = tfSel.length?tfSel:['1h']; const displayTf=timeframes[0]; const limit = Math.max(50, Math.min(1000, +$('#limit').value||300)); const topN = Math.max(5, Math.min(200, +$('#topN').value||20)); const cap = +$('#capital').value||1000000; const idrPerUSDT = +$('#idrPerUSDT').value||15000;
+
+    // fetch tickers
+    let tickers = [];
+    try{ const res = await fetchTickersBinance(); if(Array.isArray(res)) tickers = res.filter(t=>t.symbol && t.symbol.endsWith('USDT')); }
+    catch(e){ log('Fetch tickers failed: '+e.message); $('#status').innerText='Error fetching tickers'; return; }
+    if(!tickers.length){ log('No tickers returned'); $('#status').innerText='No tickers'; return; }
+    tickers.sort((a,b)=>(b.quoteVolume||0)-(a.quoteVolume||0)); const coins = tickers.slice(0, topN);
+
+    for(const c of coins){ if(abort) break; try{
+        const symbol = c.symbol; log('Processing '+symbol);
+        const perTF = {};
+        for(const tf of timeframes){ try{
+            const interval = mapTfToBinance(tf); const raw = await fetchKlinesBinance(symbol, interval, limit);
+            if(!Array.isArray(raw) || raw.length===0){ perTF[tf]=null; continue; }
+            const normalized = raw.map(k=>Array.isArray(k)?k:[k.open_time||k.t||k[0], k.open||k[1], k.high||k[2], k.low||k[3], k.close||k[4], k.volume||k[5]]);
+            const ind = analyze(normalized);
+            perTF[tf]={normalized,ind};
+        }catch(e){ log(`Klines ${symbol}@${tf} failed: ${e.message}`); perTF[tf]=null; }
+        }
+        if(!perTF[displayTf] || !perTF[displayTf].ind){ log('Main TF data missing, skip '+symbol); continue; }
+        const main = perTF[displayTf]; const indMain = main.ind; const last = indMain.last;
+        // simple pivot detection from highs/lows
+        const highs = main.normalized.map(k=>+k[2]); const lows = main.normalized.map(k=>+k[3]); const pivHigh=[], pivLow=[]; for(let i=2;i<highs.length-2;i++){ if(highs[i]>highs[i-1] && highs[i]>highs[i+1]) pivHigh.push(highs[i]); if(lows[i]<lows[i-1] && lows[i]<lows[i+1]) pivLow.push(lows[i]); }
+        const rawLevels = [...pivHigh,...pivLow]; const sr = cluster(rawLevels); const srNearest = nearestSR(sr,last);
+        // score per TF
+        const scores = []; for(const tf of timeframes){ const p=perTF[tf]; if(!p){ scores.push({tf,sig:'queue',score:0,weight:1}); continue; } const sc = scoreFrom(p.ind); scores.push({tf,sig:'queue',score:sc.score,weight:1}); }
+        // filter by RSI extreme: only long if rsi<20, only short if rsi>80
+        const finalSignals = scores.map(s=>{ const p=perTF[s.tf]; if(!p||!p.ind) return {...s,sig:'queue'}; const rsi = p.ind.rsiVal||50; if(rsi>80){ return {...s,sig: s.score<=-2.5 ? 'short':'queue'} } if(rsi<20){ return {...s,sig: s.score>=2.5 ? 'long':'queue'} } return {...s,sig:'queue'} });
+        const maj = majorityDirection(finalSignals);
+        const levelsPerTF = calcLevelsPerTF(perTF, srNearest, maj);
+        // pick final levels: sl = most conservative (tightest), tp average
+        const sls = Object.values(levelsPerTF).map(x=>x.sl); const slFinal = maj==='long'? Math.max(...sls): Math.min(...sls);
+        const tp1s = Object.values(levelsPerTF).map(x=>x.tp1); const tp1Final = tp1s.reduce((a,b)=>a+b,0)/Math.max(1,tp1s.length);
+        const item = {symbol,last,side:maj,sl:slFinal,tp1:tp1Final,perTF:levelsPerTF};
+        renderCard(item);
+      }catch(err){ log('Processing coin error: '+err.message); }
+    }
+    $('#status').innerText='Complete'; log('Scan complete');
+  }catch(e){ log('Fatal error startScan: '+(e.message||e)); $('#status').innerText='Error'; }
+}
+
+function renderCard(item){ const list=$('#list'); const d=document.createElement('div'); d.className='coin'; d.innerHTML=`<div style="display:flex;justify-content:space-between"><strong>${item.symbol}</strong><span>${item.side.toUpperCase()}</span></div><div class="small">Last: ${item.last}</div><div class="small">SL: ${item.sl.toFixed(6)} • TP1: ${item.tp1.toFixed(6)}</div><div style="margin-top:6px"><span class="link" data-s="${item.symbol}">Lihat chart</span></div>`; d.querySelector('[data-s]').onclick = ()=>{ $('#chartInfo').innerText = `${item.symbol} • SL ${item.sl.toFixed(6)} TP1 ${item.tp1.toFixed(6)}`; log('Chart show for '+item.symbol); }; list.appendChild(d); }
+
+// END
+</script>
+</body>
+</html>
